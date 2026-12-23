@@ -26,12 +26,12 @@ Python 3.11, PyTorch, NumPy and scikit-learn
 Datasets
 --------
 
-GEO ID      Study focus                          Samples
-GSE48000    VTE recurrence risk                      132
-GSE19151    Single and recurrent VTE                 133
-GSE300129   Thrombosis in critical COVID-19          112
-GSE126848   Non-alcoholic fatty liver disease         57
-GSE154918   Sepsis and septic shock                   79
+GEO ID      Study focus                        
+GSE48000    VTE recurrence risk                  
+GSE19151    Single and recurrent VTE            
+GSE300129   Thrombosis in critical COVID-19     
+GSE126848   Non-alcoholic fatty liver disease     
+GSE154918   Sepsis and septic shock            
 
 See datasets/datasets.txt for download links and publications.
 
