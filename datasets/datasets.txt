@@ -1,0 +1,37 @@
+PhenoDyNet datasets and original publications
+
+The downloads contain public expression data. The model reads preprocessed NPZ files with aligned gene priors.
+
+VTE and thrombosis cohorts
+
+GSE48000
+GEO       https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE48000
+Data      https://ftp.ncbi.nlm.nih.gov/geo/series/GSE48nnn/GSE48000/matrix/GSE48000_series_matrix.txt.gz
+Lewis DA, Suchindran S, Beckman MG, et al. (2015). Whole blood gene expression profiles distinguish clinical phenotypes of venous thromboembolism.
+Thromb Res 135(4), 659-665. https://doi.org/10.1016/j.thromres.2015.02.003
+
+GSE19151
+GEO       https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE19151
+Data      https://ftp.ncbi.nlm.nih.gov/geo/series/GSE19nnn/GSE19151/matrix/GSE19151_series_matrix.txt.gz
+Lewis DA, Stashenko GJ, Akay OM, et al. (2011). Whole blood gene expression analyses in patients with single versus recurrent venous thromboembolism.
+Thromb Res 128(6), 536-540. https://doi.org/10.1016/j.thromres.2011.06.003
+
+GSE300129
+GEO       https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE300129
+Data      https://ftp.ncbi.nlm.nih.gov/geo/series/GSE300nnn/GSE300129/matrix/GSE300129_series_matrix.txt.gz
+Cristella C, Raadsen MP, van Willigen HDG, et al. (2026). Exploring blood transcriptional signatures for thrombosis diagnosis in critically ill patients with COVID-19.
+Blood Vessel Thromb Hemost 3(1), 100137. https://doi.org/10.1016/j.bvth.2026.100137
+
+Additional cohorts
+
+GSE126848
+GEO       https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE126848
+Data      https://ftp.ncbi.nlm.nih.gov/geo/series/GSE126nnn/GSE126848/suppl/GSE126848_Gene_counts_raw.txt.gz
+Suppli MP, Rigbolt KTG, Veidal SS, et al. (2019). Hepatic transcriptome signatures in patients with varying degrees of nonalcoholic fatty liver disease compared with healthy normal-weight individuals.
+Am J Physiol Gastrointest Liver Physiol 316(4), G462-G472. https://doi.org/10.1152/ajpgi.00358.2018
+
+GSE154918
+GEO       https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE154918
+Data      https://ftp.ncbi.nlm.nih.gov/geo/series/GSE154nnn/GSE154918/suppl/GSE154918_Schughart_Sepsis_200320.txt.gz
+Herwanto V, Tang B, Wang Y, et al. (2021). Blood transcriptome analysis of patients with uncomplicated bacterial infection and sepsis.
+BMC Res Notes 14(1), 76. https://doi.org/10.1186/s13104-021-05488-w
