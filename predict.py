@@ -1,93 +1,78 @@
-from typing import NamedTuple
-
-import numpy as np
+from collections import namedtuple
 import torch
-from torch import Tensor
-from torch.nn import functional as F
+import torch.nn.functional as F
 
-from data import FOLDS, Fold
-from models.cmcm import CMCM
-from models.dmd import DMD, Profiles, SupportMemory, Views
+from data import FOLDS
+from models.dmd import DMD, Profiles, Views, SupportMemory
 
 
-class Prediction(NamedTuple):
-    train: Tensor
-    test: Tensor
-    views: Views
-    affinity: Tensor | None = None
+Prediction = namedtuple('Prediction', ['train', 'test', 'views', 'affinity'], defaults=[None])
 
 
 @torch.no_grad()
-def predict_fold(
-    branches: tuple[list[CMCM], list[CMCM]],
-    fold: Fold,
-    query: Tensor,
-    train: np.ndarray,
-    test: np.ndarray,
-    *,
-    outer: bool,
-) -> Prediction:
+def predict_fold(branches, fold, query, train, test, *, outer):
+    expression, network = branches
     support = torch.arange(len(fold.y), device=fold.x.device)
     context = fold.context(support)
     anchors = fold.positive.float()
-    expression, network = branches
 
-    def ensemble(models: list[CMCM]) -> tuple[Tensor, Tensor, Tensor | None]:
-        outputs = [model(fold, support, query, anchors, context) for model in models]
-        p = torch.stack([out.log_probs.exp() for out in outputs]).mean(0).double()
-        weights = torch.stack([out.genes.weights for out in outputs]).mean(0)
-        edges = torch.stack([out.genes.edges for out in outputs]).mean(0) if models[0].network else None
-        return p, weights, edges
-
-    b, expression_weight, _ = ensemble(expression)
-    e, network_weight, attention = ensemble(network)
+    prob_exp, weight_exp, _ = ensemble(expression, fold, support, query, anchors, context)
+    prob_net, weight_net, attention = ensemble(network, fold, support, query, anchors, context)
     if attention is None:
-        raise ValueError("Expected the network branch after the expression branch.")
-    mix = torch.stack([net.edge_strength.sigmoid() for net in network]).mean()
-    profiles = Profiles(
-        torch.cat([fold.x, query]),
-        fold.y,
-        fold.index,
-        F.normalize(fold.prior, p=1, dim=-1),
-        context[1],
-        attention,
-        mix,
-        expression_weight,
-        network_weight,
-    )
-    views, affinity = DMD.encode(profiles, b, e, outer=outer)
+        raise ValueError('Expected the network branch after the expression branch.')
+
+    gate = torch.stack([model.edge_strength.sigmoid() for model in network]).mean()
+    prior = F.normalize(fold.prior, p=1, dim=-1)
+    x = torch.cat([fold.x, query])
+    _, corr = context
+    profiles = Profiles(x, fold.y, fold.index, prior, corr, attention, gate, weight_exp, weight_net)
+    views, affinity = DMD.encode(profiles, prob_exp, prob_net, outer=outer)
     return Prediction(torch.as_tensor(train), torch.as_tensor(test), views, affinity)
 
 
-def assemble(predictions: dict[tuple[int, ...], Prediction], outer: int) -> SupportMemory:
-    held = predictions[(outer,)]
-    support, trials = [], [held.views]
-    ids, inner = [], []
-    for j in FOLDS:
-        if j == outer:
-            continue
-        block = predictions[tuple(sorted((outer, j)))]
-        validation = predictions[(j,)].test
-        excluded = torch.cat((validation, held.test))
-        if not torch.equal(block.test, excluded.sort().values) or torch.isin(block.train, excluded).any():
-            raise ValueError("A paired holdout has inconsistent training or evaluation indices.")
-        support.append(block.views.select(torch.isin(block.test, validation)))
-        trials.append(block.views.select(torch.isin(block.test, held.test)))
-        ids.append(validation)
-        inner.append(torch.full_like(validation, j))
+def ensemble(models, fold, support, query, anchors, context):
+    probabilities, weights, edges = [], [], []
+    for model in models:
+        out = model(fold, support, query, anchors, context)
+        probabilities.append(out.log_probs.exp())
+        weights.append(out.genes.weights)
+        if model.network:
+            edges.append(out.genes.edges)
 
-    train = torch.cat(ids)
-    if not torch.equal(train.sort().values, held.train) or held.affinity is None:
-        raise ValueError("Support indices do not match the outer training fold.")
-    n = len(train)
-    order = torch.searchsorted(held.train, train)
-    similarity = held.affinity[:, :, order]
-    affinity = torch.cat([similarity[:, order], similarity[:, n:].repeat(1, len(trials), 1)], 1)
-    return SupportMemory(
-        Views.concatenate(support),
-        Views.concatenate(trials),
-        affinity,
-        torch.cat(inner),
-        train,
-        held.test,
-    )
+    prob = torch.stack(probabilities).mean(0).double()
+    weight = torch.stack(weights).mean(0)
+    attention = torch.stack(edges).mean(0) if edges else None
+    return prob, weight, attention
+
+
+def assemble(predictions, outer):
+    current = predictions[(outer,)]
+    support, trials = [], [current.views]
+    train_ids, fold_ids = [], []
+
+    for k in FOLDS:
+        if k == outer:
+            continue
+        pair = (min(outer, k), max(outer, k))
+        result = predictions[pair]
+        validation = predictions[(k,)].test
+        excluded = torch.cat([validation, current.test]).sort().values
+        if not torch.equal(result.test, excluded) or torch.isin(result.train, excluded).any():
+            raise ValueError('The training and test indices do not match the two held-out folds.')
+
+        support.append(result.views.select(torch.isin(result.test, validation)))
+        trials.append(result.views.select(torch.isin(result.test, current.test)))
+        train_ids.append(validation)
+        fold_ids.append(torch.full_like(validation, k))
+
+    train = torch.cat(train_ids)
+    if not torch.equal(train.sort().values, current.train) or current.affinity is None:
+        raise ValueError('Support samples must match the outer training set.')
+
+    order = torch.searchsorted(current.train, train)
+    similarity = current.affinity[:, :, order]
+    train_sim = similarity[:, order]
+    test_sim = similarity[:, len(train):].repeat(1, len(trials), 1)
+    affinity = torch.cat([train_sim, test_sim], dim=1)
+    return SupportMemory(Views.concatenate(support), Views.concatenate(trials), affinity,
+                         torch.cat(fold_ids), train, current.test)

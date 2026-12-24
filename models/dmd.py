@@ -1,485 +1,806 @@
-from __future__ import annotations
-
-from collections.abc import Callable, Iterator
+from collections import namedtuple
 from math import log
-from typing import NamedTuple
-
 import torch
-from torch import Tensor, nn
-from torch.nn import functional as F
-
+from torch import nn
+import torch.nn.functional as F
 from .cmcm import adjusted_product
 
 
 class DMD:
     @staticmethod
     @torch.no_grad()
-    def encode(data: Profiles, expression: Tensor, network: Tensor, *, outer: bool) -> tuple[Views, Tensor | None]:
-        base = fuse(expression, network, data.y.bincount(minlength=expression.size(1)))
-        neighbours = data.neighbours()
-        signal = data.retrieve(base, *neighbours)
-        if data.x.device.type != "cpu":
-            data = Profiles(*(v.cpu() for v in data))
-            neighbours = data.neighbours()
-        local, channels, affinity = data.local_views(outer, *neighbours)
-        return Views(signal, base.cpu(), expression.cpu(), network.cpu(), local, channels), affinity
+    def encode(data, expression, network, *, outer):
+        counts = data.y.bincount(minlength=expression.size(1))
+        base = fuse(expression, network, counts)
+        mean, signed = data.neighbours()
+        signal = data.retrieve(base, mean, signed)
+
+        if data.x.device.type != 'cpu':
+            data = data.cpu()
+            mean, signed = data.neighbours()
+        local, channels, affinity = data.local_views(outer, mean, signed)
+        views = Views(signal, base.cpu(), expression.cpu(), network.cpu(), local, channels)
+        return views, affinity
+
+    def predict(self, memory, y):
+        support, trials = memory.support, memory.trials
+        classes = support.base.size(1)
+        n_test = len(memory.test)
+        if len(y) != len(memory.train) or y.bincount(minlength=classes).min() == 0:
+            raise ValueError('The support set must include all classes and match the training indices.')
+
+        use_retrieval = self.select(memory, y)
+        if use_retrieval:
+            Xtrain = support.features()
+            Xtest = trials.features().reshape(-1, n_test, Xtrain.size(1))
+            return self.direct(Xtrain, Xtest, y, classes)
+        return self.residual(memory, y, classes)
 
     @staticmethod
-    def select(memory: SupportMemory, y: Tensor) -> bool:
+    def select(memory, y):
         logits = log_prob(memory.support.base)
         margin = logits[:, 1:].amax(1) - logits[:, 0]
-        scores = torch.stack([margin, memory.support.retrieved], 1)
+        scores = torch.stack([margin, memory.support.retrieved], dim=1)
         if not torch.isfinite(scores).all():
-            raise ValueError("Nonfinite validation evidence.")
+            raise ValueError('Validation scores must be finite.')
+
         auc = []
-        for fold in memory.inner.unique():
-            mask = memory.inner == fold
-            auc.append(concordance(scores[mask], y[mask] == 0, y[mask] > 0))
-        fused, direct = torch.stack(auc).mean(0)
-        return bool(direct > fused)
-
-    def predict(self, memory: SupportMemory, y: Tensor) -> Tensor:
-        support, trials = memory.support, memory.trials
-        classes, n, m = support.base.size(1), len(y), len(memory.test)
-        if n != len(memory.train) or y.bincount(minlength=classes).min() == 0:
-            raise ValueError("The support set must include all classes and match the training indices.")
-        if self.select(memory, y):
-            return self.direct(support.features(), trials.features().reshape(-1, m, 4), y, classes)
-
-        base = restore(support.signal, classes)
-        calibration = RankCalibration(y, classes)
-        decoder, anchor = calibration.fit(support.signal, base, memory.inner)
-        views = Views.concatenate([support, trials])
-        residual = ResidualDecoder(views, torch.cat([base, trials.base]), y, anchor, memory.affinity)
-        scores = residual.refine(decoder)
-        return calibration.levels(scores[:n], scores[n:].reshape(-1, m, classes))
+        for k in memory.inner.unique():
+            ids = memory.inner == k
+            labels = y[ids]
+            auc.append(concordance(scores[ids], labels == 0, labels > 0))
+        fusion_auc, retrieval_auc = torch.stack(auc).mean(0)
+        return bool(retrieval_auc > fusion_auc)
 
     @staticmethod
-    def direct(x: Tensor, trials: Tensor, y: Tensor, classes: int) -> Tensor:
-        pairs = list(comparisons(y, classes))
-        center = torch.stack([0.5 * (x[a].mean(0) + x[b].mean(0)) for a, b in pairs])
-        scale = torch.stack([x[a | b].std(0) for a, b in pairs]).clamp_min(1e-6)
-        attention = nn.Parameter(x.new_zeros(x.size(1)))
-        logscale = nn.Parameter(x.new_zeros(classes - 1))
-        offset = nn.Parameter(torch.zeros_like(logscale))
-        target = F.one_hot(y, classes).double()
-        weights = target.sum(0).reciprocal()
+    def direct(x, trials, y, classes):
+        model = DirectDecoder(x, y, classes)
+        optimize(model.parameters(), model.loss, lr=0.08, steps=48)
+        model.eval()
+        log_probs, _ = model(trials)
+        prob = log_probs.exp()
+        return 0.5 * (prob[0] + prob[1:].mean(0))
 
-        def decode(data: Tensor) -> tuple[Tensor, Tensor]:
-            z = ((data.unsqueeze(-2) - center) / scale).clamp(-3, 3)
-            root = (z[..., 0, :] * (2 * attention).softmax(-1)).sum(-1, keepdim=True)
-            margins = torch.cat([root, z[..., 1:, -1]], -1) * (1.2 * logscale.tanh()).exp() + offset
-            h = margins[..., :1]
-            logits = F.pad(margins[..., 1:].cumsum(-1), (1, 0))
-            risk = (logits - logits.mean(-1, keepdim=True)).log_softmax(-1)
-            return torch.cat([F.logsigmoid(-h), F.logsigmoid(h) + risk], -1), margins
+    @staticmethod
+    def residual(memory, y, classes):
+        support, trials = memory.support, memory.trials
+        base = restore(support.signal, classes)
+        calibration = RankCalibration(y, classes)
+        anchor = calibration.fit(support.signal, base, memory.inner)
 
-        def objective() -> Tensor:
-            logp, margins = decode(x)
-            rank = [F.softplus(margins[a, j] - margins[b, j, None]).mean() for j, (a, b) in enumerate(pairs)]
-            penalty = (
-                0.003 * attention.square().sum() + 0.04 * offset.square().sum() + 0.012 * logscale.square().sum()
-            )
-            loss = F.nll_loss(logp, y, weight=weights) + 0.5 * torch.stack(rank).mean()
-            return loss - 0.25 * soft_f1(logp.exp(), target) + penalty
+        views = Views.concatenate([support, trials])
+        initial = torch.cat([base, trials.base])
+        decoder = ResidualDecoder(views, initial, y, anchor, memory.affinity)
+        prob = decoder.refine(calibration)
 
-        optimize([attention, logscale, offset], objective, lr=0.08, steps=48)
-        p = decode(trials)[0].exp()
-        return 0.5 * (p[0] + p[1:].mean(0))
+        train_prob = prob[:len(y)]
+        test_prob = prob[len(y):].reshape(-1, len(memory.test), classes)
+        return calibration.levels(train_prob, test_prob)
 
 
-class Views(NamedTuple):
-    signal: Tensor
-    base: Tensor
-    expression: Tensor
-    network: Tensor
-    local: Tensor
-    channels: tuple[Tensor, ...]
+SupportMemory = namedtuple('SupportMemory', ['support', 'trials', 'affinity', 'inner', 'train', 'test'])
 
-    def select(self, rows: Tensor) -> Views:
-        return Views(*(v[rows] for v in self[:-1]), tuple(v[rows] for v in self.channels))
 
-    @classmethod
-    def concatenate(cls, views: list[Views]) -> Views:
-        *features, channels = zip(*views, strict=True)
-        combined = [torch.cat(column) for column in features]
-        combined[-1] = combined[-1].double()
-        return cls(*combined, tuple(torch.cat(v).double() for v in zip(*channels, strict=True)))
+class Views:
+    def __init__(self, signal, base, expression, network, local, channels):
+        self.signal = signal
+        self.base = base
+        self.expression = expression
+        self.network = network
+        self.local = local
+        self.channels = channels
+
+    def select(self, rows):
+        channels = tuple(x[rows] for x in self.channels)
+        return Views(self.signal[rows], self.base[rows], self.expression[rows],
+                     self.network[rows], self.local[rows], channels)
+
+    @staticmethod
+    def concatenate(views):
+        signal = torch.cat([v.signal for v in views])
+        base = torch.cat([v.base for v in views])
+        expression = torch.cat([v.expression for v in views])
+        network = torch.cat([v.network for v in views])
+        local = torch.cat([v.local for v in views]).double()
+        channels = []
+        for i in range(len(views[0].channels)):
+            channels.append(torch.cat([v.channels[i] for v in views]).double())
+        return Views(signal, base, expression, network, local, tuple(channels))
 
     @property
-    def retrieved(self) -> Tensor:
+    def retrieved(self):
         start = self.base.size(1) - 1
-        return self.signal[:, start : start + 3].double().mean(1)
+        return self.signal[:, start:start + 3].double().mean(1)
 
-    def features(self) -> Tensor:
-        def margin(p: Tensor) -> Tensor:
-            z = p.double().clamp_min(1e-14).log()
-            return z[:, 1:].logsumexp(1) - z[:, 0]
-
-        return torch.stack(
-            [margin(self.expression), margin(self.network), self.signal[:, 0].double(), self.retrieved], 1
-        )
-
-
-class SupportMemory(NamedTuple):
-    support: Views
-    trials: Views
-    affinity: Tensor
-    inner: Tensor
-    train: Tensor
-    test: Tensor
+    def features(self):
+        exp = self.expression.double().clamp_min(1e-14).log()
+        net = self.network.double().clamp_min(1e-14).log()
+        exp_score = exp[:, 1:].logsumexp(1) - exp[:, 0]
+        net_score = net[:, 1:].logsumexp(1) - net[:, 0]
+        fused = self.signal[:, 0].double()
+        return torch.stack([exp_score, net_score, fused, self.retrieved], dim=1)
 
 
-class Profiles(NamedTuple):
-    x: Tensor
-    y: Tensor
-    index: Tensor
-    prior: Tensor
-    correlation: Tensor
-    attention: Tensor
-    mix: Tensor
-    expression_weight: Tensor
-    network_weight: Tensor
+class Profiles:
+    def __init__(self, x, y, index, prior, correlation, attention, mix, expression_weight, network_weight):
+        self.x = x
+        self.y = y
+        self.index = index
+        self.prior = prior
+        self.correlation = correlation
+        self.attention = attention
+        self.mix = mix
+        self.expression_weight = expression_weight
+        self.network_weight = network_weight
 
-    def aggregate(self, weights: Tensor) -> Tensor:
-        return torch.cat([(block[:, self.index] * weights).sum(-1) for block in self.x.split(64)])
+    def cpu(self):
+        return Profiles(self.x.cpu(), self.y.cpu(), self.index.cpu(), self.prior.cpu(),
+                        self.correlation.cpu(), self.attention.cpu(), self.mix.cpu(),
+                        self.expression_weight.cpu(), self.network_weight.cpu())
 
-    def neighbours(self) -> tuple[Tensor, Tensor]:
-        alpha = torch.lerp(self.prior, self.attention.mean(1), self.mix)
-        return self.aggregate(alpha), self.aggregate((self.attention * self.correlation).mean(1))
+    def aggregate(self, weights):
+        values = []
+        for x in self.x.split(64):
+            values.append((x[:, self.index] * weights).sum(-1))
+        return torch.cat(values)
 
-    def similarities(self, classes: int, mean: Tensor, signed: Tensor) -> Tensor:
+    def neighbours(self):
+        weights = torch.lerp(self.prior, self.attention.mean(1), self.mix)
+        signed = (self.attention * self.correlation).mean(1)
+        return self.aggregate(weights), self.aggregate(signed)
+
+    def retrieve(self, base, mean, signed):
+        n, classes = len(self.y), base.size(1)
+        similarity = self.similarities(classes, mean, signed)
+        strength = similarity.new_tensor([0.25, 0.25, 0.25, 4, 4, 0.25, 4, 4, 4, 4])
+        strength = strength[:len(similarity), None, None]
+        inverse = inverse_kernel(similarity[:, :n], strength)
+        labels = F.one_hot(self.y, classes).float()
+        score = similarity[:, n:] @ inverse @ (labels / labels.sum(0))
+        score = score * strength.clamp_min(1)
+
+        status = score[:3, :, 1:].mean(-1) - score[:3, :, 0]
+        direction = 0.5 * (score[3:5, :, -1] - score[3:5, :, 1])
+        evidence = [status, direction]
+        if classes == 4:
+            middle = score[5:, :, 2] - 0.5 * (score[5:, :, 1] + score[5:, :, 3])
+            evidence.append(middle)
+            base = base.cpu()
+
+        fused = contrasts(base).cpu()
+        retrieved = torch.cat(evidence, dim=0).T.cpu()
+        return torch.cat([fused, retrieved], dim=1)
+
+    def similarities(self, classes, mean, signed):
         x, n = self.x, len(self.y)
         weights = self.network_weight.mean(1).sqrt()
         residual = x - signed
-        residual = residual / residual[:n].square().mean(0).clamp_min(0.04).sqrt()
+        scale = residual[:n].square().mean(0).clamp_min(0.04).sqrt()
+        residual = residual / scale
         product = adjusted_product(x, mean, slice(n))
 
         i, k = torch.where(self.prior > 0)
         j = self.index[i, k]
         corr = self.correlation[i, :, k].mean(1)
         xi, xj = x[:, i], x[:, j]
-        edge = (xi * xj - 0.5 * corr * (xi.square() + xj.square())) * self.prior[i, k].sqrt()
+        edge = xi * xj - 0.5 * corr * (xi.square() + xj.square())
+        edge = edge * self.prior[i, k].sqrt()
 
-        def match(z: Tensor) -> Tensor:
-            return cosine_memory(z, n)
-
-        expr = match(x * self.expression_weight.mean(1))
-        graph = match(product * weights)
-        magnitude = match(x.abs() * weights)
-        views = [match(mean.abs() * weights), magnitude, match(residual.abs() * weights)]
-        views += [0.5 * (match(edge) + expr), 0.25 * (2 * expr + graph + expr.square())]
+        expression = cosine_memory(x * self.expression_weight.mean(1), n)
+        network = cosine_memory(product * weights, n)
+        magnitude = cosine_memory(x.abs() * weights, n)
+        views = [
+            cosine_memory(mean.abs() * weights, n),
+            magnitude,
+            cosine_memory(residual.abs() * weights, n),
+            0.5 * (cosine_memory(edge, n) + expression),
+            0.25 * (2 * expression + network + expression.square())
+        ]
         if classes == 4:
-            views += [graph.square(), match(x * signed * weights), match(x.square() * weights)]
-            views += [match(x.tanh() * mean.tanh() * weights), magnitude]
+            views.extend([
+                network.square(),
+                cosine_memory(x * signed * weights, n),
+                cosine_memory(x.square() * weights, n),
+                cosine_memory(x.tanh() * mean.tanh() * weights, n),
+                magnitude
+            ])
         return torch.stack(views)
 
-    def retrieve(self, base: Tensor, mean: Tensor, signed: Tensor) -> Tensor:
-        n, classes = len(self.y), base.size(1)
-        sim = self.similarities(classes, mean, signed)
-        strength = sim.new_tensor([0.25, 0.25, 0.25, 4, 4, 0.25, 4, 4, 4, 4])[: len(sim), None, None]
-        inverse = inverse_kernel(sim[:, :n], strength)
-        labels = F.one_hot(self.y, classes).float()
-        z = (sim[:, n:] @ inverse @ (labels / labels.sum(0))) * strength.clamp_min(1)
-        status = z[:3, :, 1:].mean(-1) - z[:3, :, 0]
-        direction = 0.5 * (z[3:5, :, -1] - z[3:5, :, 1])
-        evidence = [status, direction]
-        if classes == 4:
-            evidence.append(z[5:, :, 2] - 0.5 * (z[5:, :, 1] + z[5:, :, 3]))
-        axes = contrasts(base.cpu()) if classes == 4 else contrasts(base).cpu()
-        return torch.cat([axes, torch.cat(evidence, 0).T.cpu()], 1)
-
-    def local_views(
-        self, outer: bool, mean: Tensor, signed: Tensor
-    ) -> tuple[Tensor, tuple[Tensor, ...], Tensor | None]:
+    def local_views(self, outer, mean, signed):
         x, y = self.x, self.y
+        n = len(y)
+        classes = self.expression_weight.size(1) + 1
         fixed = self.aggregate(self.prior)
         residual = x - self.aggregate(self.correlation.mean(1) * self.prior)
         edges = self.attention * self.correlation
-        delta = self.aggregate(edges[:, 1:].mean(1) - edges[:, 0])
-        test = torch.arange(len(y), len(x))
+        change = self.aggregate(edges[:, 1:].mean(1) - edges[:, 0])
+        test = torch.arange(n, len(x))
+
         channels, local = [], []
-        for j, (a, b) in enumerate(comparisons(y, self.expression_weight.size(1) + 1)):
-            rows = torch.cat([torch.where(a | b)[0], test])
-            labels = b[a | b].long()
+        for i, (left, right) in enumerate(comparisons(y, classes)):
+            train = left | right
+            rows = torch.cat([torch.where(train)[0], test])
+            labels = right[train].long()
             u, v, r = x[rows], mean[rows], signed[rows]
-            w, g = self.expression_weight[:, j], self.network_weight[:, j].sqrt()
-            if j:
-                features = [u.tanh() * w, bounded(r, labels) * g, bounded(u * v, labels) * g, u * v * g]
-                pair_labels, pair = labels, [u.abs(), fixed[rows].abs(), residual[rows].abs()]
-            else:
-                features = [u * w, u.tanh() * w, bounded(u, labels) * w, bounded(r, labels) * g]
-                features += [
-                    bounded(u - r, labels) * w,
-                    bounded(delta, labels) * g,
-                    bounded(v, labels) * w,
-                    bounded(u - v, labels) * w,
+            w_exp = self.expression_weight[:, i]
+            w_net = self.network_weight[:, i].sqrt()
+
+            if i == 0:
+                features = [
+                    u * w_exp, u.tanh() * w_exp,
+                    bounded(u, labels) * w_exp, bounded(r, labels) * w_net,
+                    bounded(u - r, labels) * w_exp, bounded(change, labels) * w_net,
+                    bounded(v, labels) * w_exp, bounded(u - v, labels) * w_exp
                 ]
+                channels.append(readout(features, labels, prototype_from=len(features)))
+
                 subset = torch.cat([torch.where(y <= 1)[0], test])
-                pair_labels = y[y <= 1]
-                pair = [x[subset]] + [bounded(v[subset], pair_labels, 0.08) for v in (residual, x - fixed)]
-            channels.append(readout(features, labels, prototype_from=2 if j else len(features)))
-            local.append(readout(pair, pair_labels, prototype_from=0 if j else len(pair)))
+                pair_y = y[y <= 1]
+                pair = [x[subset], bounded(residual[subset], pair_y, 0.08),
+                        bounded((x - fixed)[subset], pair_y, 0.08)]
+                local.append(readout(pair, pair_y, prototype_from=len(pair)))
+            else:
+                features = [
+                    u.tanh() * w_exp, bounded(r, labels) * w_net,
+                    bounded(u * v, labels) * w_net, u * v * w_net
+                ]
+                channels.append(readout(features, labels, prototype_from=2))
+                pair = [u.abs(), fixed[rows].abs(), residual[rows].abs()]
+                local.append(readout(pair, labels, prototype_from=0))
 
         affinity = None
         if outer:
-            n = len(y)
-            expr = 0.5 * (cosine_memory(x, n) + cosine_memory(x.tanh(), n))
-            affinity = torch.stack([expr, cosine_memory((x - fixed).tanh(), n)])
-        return torch.stack(local, 1), tuple(channels), affinity
+            expression = 0.5 * (cosine_memory(x, n) + cosine_memory(x.tanh(), n))
+            network = cosine_memory((x - fixed).tanh(), n)
+            affinity = torch.stack([expression, network])
+        return torch.stack(local, dim=1), tuple(channels), affinity
 
 
-def cosine_memory(values: Tensor, n: int) -> Tensor:
+def cosine_memory(values, n):
     z = F.normalize(values - values[:n].mean(0), dim=1)
-    return z @ z[:n].T
+    return torch.matmul(z, z[:n].T)
 
 
-def inverse_kernel(kernel: Tensor, strength: float | Tensor) -> Tensor:
+def inverse_kernel(kernel, strength):
     eye = torch.eye(kernel.size(-1), device=kernel.device, dtype=kernel.dtype)
-    system = eye + strength * kernel
-    inverse = eye / system.abs().sum(-1).amax(-1)[..., None, None]
-    for step in range(7 if isinstance(strength, Tensor) else 6):
-        update = inverse + 0.9 * (inverse @ (eye - system @ inverse))
-        inverse = torch.where(strength >= 4, update, inverse) if step == 6 else update
+    matrix = eye + strength * kernel
+    inverse = eye / matrix.abs().sum(-1).amax(-1)[..., None, None]
+    for _ in range(6):
+        inverse = inverse + 0.9 * (inverse @ (eye - matrix @ inverse))
+    if torch.is_tensor(strength):
+        update = inverse + 0.9 * (inverse @ (eye - matrix @ inverse))
+        inverse = torch.where(strength >= 4, update, inverse)
     return inverse
 
 
-def bounded(x: Tensor, labels: Tensor, floor: float = 0.07) -> Tensor:
-    support = x[: len(labels)]
-    return ((x - support.mean(0)) / support.std(0, unbiased=False).clamp_min(floor)).tanh()
+def bounded(x, labels, floor=0.07):
+    train = x[:len(labels)]
+    std = train.std(0, unbiased=False).clamp_min(floor)
+    return ((x - train.mean(0)) / std).tanh()
 
 
-def readout(features: list[Tensor], y: Tensor, prototype_from: int) -> Tensor:
+def readout(features, y, prototype_from):
     target = y.float()
     direction = target / target.sum() - (1 - target) / (1 - target).sum()
     scores = []
-    for i, feature in enumerate(features):
-        support, query = feature[: len(y)], feature[len(y) :]
-        center = (support[y == 0].mean(0) + support[y == 1].mean(0)) * 0.5
-        support = F.normalize(support - center, dim=1)
-        query = F.normalize(query - center, dim=1)
-        if i >= prototype_from:
-            scores.append(query @ F.normalize(direction @ support, dim=0))
+    for i, x in enumerate(features):
+        Xtrain, Xtest = x[:len(y)], x[len(y):]
+        center = 0.5 * (Xtrain[y == 0].mean(0) + Xtrain[y == 1].mean(0))
+        Xtrain = F.normalize(Xtrain - center, dim=1)
+        Xtest = F.normalize(Xtest - center, dim=1)
+        if i < prototype_from:
+            inverse = inverse_kernel(Xtrain @ Xtrain.T, 8.0)
+            score = Xtest @ Xtrain.T @ inverse @ direction
         else:
-            inverse = inverse_kernel(support @ support.T, 8.0)
-            scores.append(query @ support.T @ inverse @ direction)
-    return torch.stack(scores, 1)
+            prototype = F.normalize(direction @ Xtrain, dim=0)
+            score = Xtest @ prototype
+        scores.append(score)
+    return torch.stack(scores, dim=1)
 
 
-def comparisons(y: Tensor, classes: int) -> Iterator[tuple[Tensor, Tensor]]:
-    yield y == 0, y > 0
+def comparisons(y, classes):
+    pairs = [(y == 0, y > 0)]
     for i in range(1, classes - 1):
-        yield y == i, y == i + 1
+        pairs.append((y == i, y == i + 1))
+    return pairs
 
 
-def log_prob(p: Tensor) -> Tensor:
+def log_prob(p):
     return p.clamp_min(1e-16).log()
 
 
-def fuse(expression: Tensor, network: Tensor, counts: Tensor) -> Tensor:
-    b, e = log_prob(expression.double()), log_prob(network.double())
-    offset = log(b.size(1) - 1)
+def fuse(expression, network, counts):
+    exp = log_prob(expression.double())
+    net = log_prob(network.double())
+    offset = log(exp.size(1) - 1)
+    exp_score = exp[:, 1:].logsumexp(1) - exp[:, 0] - offset
+    net_score = net[:, 1:].logsumexp(1) - net[:, 0] - offset
+    patient = (offset + 2.4 * (0.8 * exp_score + 0.2 * net_score)).sigmoid()
 
-    def status(z: Tensor) -> Tensor:
-        return z[:, 1:].logsumexp(1) - z[:, 0] - offset
-
-    patient = (offset + 2.4 * (0.8 * status(b) + 0.2 * status(e))).sigmoid()
-    d = 0.5 * (b[:, -1] - b[:, 1])
-    logits = [-3 * d, 3 * d]
-    if b.size(1) == 4:
-        mid_b = b[:, 2] - 0.5 * (b[:, 1] + b[:, 3])
-        mid_e = e[:, 2] - 0.5 * (e[:, 1] + e[:, 3])
-        logits.insert(1, 1.5 * (mid_e - 0.5 * mid_b) + 0.2)
-    risk = torch.stack(logits, 1).softmax(1)
-    p = torch.cat([(1 - patient)[:, None], patient[:, None] * risk], 1) * counts.double().sqrt()
-    return p / p.sum(1, keepdim=True)
+    diff = 0.5 * (exp[:, -1] - exp[:, 1])
+    risk = [-3 * diff, 3 * diff]
+    if exp.size(1) == 4:
+        mid_exp = exp[:, 2] - 0.5 * (exp[:, 1] + exp[:, 3])
+        mid_net = net[:, 2] - 0.5 * (net[:, 1] + net[:, 3])
+        risk.insert(1, 1.5 * (mid_net - 0.5 * mid_exp) + 0.2)
+    risk = torch.stack(risk, dim=1).softmax(1)
+    prob = torch.cat([(1 - patient)[:, None], patient[:, None] * risk], dim=1)
+    prob = prob * counts.double().sqrt()
+    return prob / prob.sum(1, keepdim=True)
 
 
-def contrasts(probs: Tensor) -> Tensor:
+def contrasts(probs):
     p = probs.float().clamp_min(1e-12).log()
-    history = p[:, 1:].logsumexp(1) - p[:, 0]
+    status = p[:, 1:].logsumexp(1) - p[:, 0]
     direction = 0.5 * (p[:, -1] - p[:, 1])
-    axes = [history, direction]
+    scores = [status, direction]
     if p.size(1) == 4:
-        axes.append(p[:, 2] - 0.5 * (p[:, 1] + p[:, 3]))
-    return torch.stack(axes, 1)
+        scores.append(p[:, 2] - 0.5 * (p[:, 1] + p[:, 3]))
+    return torch.stack(scores, dim=1)
 
 
-def restore(signal: Tensor, classes: int) -> Tensor:
+def restore(signal, classes):
     x = signal.double()
-    d = x[:, 1]
-    conditional = torch.stack((-d, d) if classes == 3 else (-d, x[:, 2], d), dim=1)
     patient = x[:, :1].sigmoid()
-    return torch.cat((1 - patient, patient * conditional.softmax(1)), 1)
+    diff = x[:, 1]
+    if classes == 3:
+        risk = torch.stack([-diff, diff], dim=1)
+    else:
+        risk = torch.stack([-diff, x[:, 2], diff], dim=1)
+    return torch.cat([1 - patient, patient * risk.softmax(1)], dim=1)
 
 
-def adjust(views: Views, current: Tensor, counts: Tensor, delta: Tensor) -> Tensor:
-    differences = F.pad(delta[:, 1:].cumsum(1), (1, 0))
-    risk = log_prob(current[:, 1:])
-    reference = risk - 0.5 * counts[1:].double().log()
-    margin = delta[:, 0] + risk.amax(1) - (risk + differences).amax(1)
-    change = margin + (reference + differences).logsumexp(1) - reference.logsumexp(1)
+class DirectDecoder(nn.Module):
+    def __init__(self, x, y, classes):
+        super(DirectDecoder, self).__init__()
+        self.x, self.y = x, y
+        self.pairs = comparisons(y, classes)
+        self.target = F.one_hot(y, classes).double()
+        self.weights = self.target.sum(0).reciprocal()
 
-    def shift(p: Tensor, offset: Tensor) -> Tensor:
-        z = log_prob(p.double())
-        mass = z[:, 1:].logsumexp(1, keepdim=True) - z[:, :1] + change[:, None] / 2.4
-        conditional = (z[:, 1:] + offset).log_softmax(1)
-        return torch.cat([torch.zeros_like(mass), mass + conditional], 1).softmax(1)
+        centers, scales = [], []
+        for left, right in self.pairs:
+            centers.append(0.5 * (x[left].mean(0) + x[right].mean(0)))
+            scales.append(x[left | right].std(0))
+        self.center = torch.stack(centers)
+        self.scale = torch.stack(scales).clamp_min(1e-6)
+        self.attention = nn.Parameter(x.new_zeros(x.size(1)))
+        self.logscale = nn.Parameter(x.new_zeros(classes - 1))
+        self.offset = nn.Parameter(x.new_zeros(classes - 1))
 
-    return fuse(shift(views.expression, differences / 3), shift(views.network, differences * (5 / 6)), counts)
+    def forward(self, x):
+        z = ((x.unsqueeze(-2) - self.center) / self.scale).clamp(-3, 3)
+        weights = (2 * self.attention).softmax(-1)
+        status = (z[..., 0, :] * weights).sum(-1, keepdim=True)
+        scores = torch.cat([status, z[..., 1:, -1]], dim=-1)
+        margins = scores * (1.2 * self.logscale.tanh()).exp() + self.offset
+
+        status = margins[..., :1]
+        logits = F.pad(margins[..., 1:].cumsum(-1), (1, 0))
+        risk = (logits - logits.mean(-1, keepdim=True)).log_softmax(-1)
+        control = F.logsigmoid(-status)
+        patient = F.logsigmoid(status) + risk
+        return torch.cat([control, patient], dim=-1), margins
+
+    def loss(self):
+        log_probs, margins = self(self.x)
+        rank = []
+        for i, (left, right) in enumerate(self.pairs):
+            diff = margins[left, i] - margins[right, i, None]
+            rank.append(F.softplus(diff).mean())
+
+        loss_class = F.nll_loss(log_probs, self.y, weight=self.weights)
+        loss_rank = torch.stack(rank).mean()
+        f1 = soft_f1(log_probs.exp(), self.target)
+        penalty = 0.003 * self.attention.square().sum() + 0.04 * self.offset.square().sum()
+        penalty = penalty + 0.012 * self.logscale.square().sum()
+        return loss_class + 0.5 * loss_rank - 0.25 * f1 + penalty
 
 
-def with_risk_margins(reference: Tensor, differences: Tensor) -> Tensor:
-    risk = F.pad(differences.cumsum(1), (1, 0))
-    gap = reference[:, :1] - reference[:, 1:].amax(1, keepdim=True)
-    return torch.cat([gap, risk - risk.amax(1, keepdim=True)], 1).softmax(1)
+class PrototypeDecoder(nn.Module):
+    def __init__(self, x, y, classes):
+        super(PrototypeDecoder, self).__init__()
+        if classes == 3:
+            self.groups = (3, 2)
+            initial = [[-1.0, -0.2], [0.0, -1.0], [0.0, 1.0]]
+        else:
+            self.groups = (3, 2, 5)
+            initial = [[-1.0, -0.2, 0.0], [0.0, -1.0, -0.5],
+                       [0.5, 0.0, 1.0], [0.0, 1.0, -0.5]]
+
+        self.origin = torch.tensor(initial)
+        self.offset = nn.Parameter(torch.zeros(len(self.groups)))
+        self.prototypes = nn.Parameter(torch.zeros_like(self.origin))
+        self.temperature = nn.Parameter(torch.zeros(1))
+
+        self.y = y
+        self.target = F.one_hot(y, classes).float()
+        counts = self.target.sum(0).log()
+        self.prior = counts - counts.mean()
+        self.weights = (-0.5 * self.prior).exp()
+
+        self.mean = x.mean(0)
+        self.std = x.std(0).clamp_min(1e-6)
+        self.fused, self.memory = self.components(x)
+        shared = (self.fused * self.memory).mean(0)
+        self.overlap = shared / self.memory.square().mean(0).clamp_min(0.01)
+
+    def components(self, x):
+        z = (x - self.mean) / self.std
+        n = len(self.groups)
+        fused = z[:, :n]
+        views = z[:, n:].split(self.groups, dim=1)
+        memory = torch.stack([view.mean(1) for view in views], dim=1)
+        return fused, memory
+
+    def residual(self, fused, memory):
+        weight = (0.8 + 0.15 * self.offset.tanh()) * self.overlap
+        return fused - weight * memory
+
+    def match(self, residual, train_residual):
+        center = train_residual.mean(0)
+        scale = train_residual.std(0).clamp_min(0.08)
+        z = (residual - center) / scale
+        prototypes = self.origin + 0.15 * self.prototypes.tanh()
+        scores = torch.matmul(z, prototypes.T) + 0.5 * self.prior
+        return scores * self.temperature.exp()
+
+    def loss(self):
+        residual = self.residual(self.fused, self.memory)
+        logits = self.match(residual, residual)
+        loss_class = F.cross_entropy(logits, self.y, weight=self.weights)
+        f1 = soft_f1((2 * logits).softmax(1), self.target)
+        penalty = 0.04 * self.offset.square().sum() + 0.05 * self.prototypes.square().sum()
+        return loss_class - 0.5 * f1 + penalty
+
+    def forward(self, x):
+        fused, memory = self.components(x)
+        residual = self.residual(fused, memory)
+        train_residual = self.residual(self.fused, self.memory)
+        return self.match(residual, train_residual)
 
 
-class Quality(NamedTuple):
-    weak: Tensor
-    gap: Tensor
-    expression: Tensor
-    error: Tensor
+def train_prototypes(x, y, classes):
+    model = PrototypeDecoder(x, y, classes)
+    optimize(model.parameters(), model.loss, lr=0.025, steps=24, decay=0.1, clip=1.0)
+    return model.eval()
 
 
-class ResidualDecoder(NamedTuple):
-    views: Views
-    base: Tensor
-    y: Tensor
-    anchor: Tensor
-    affinity: Tensor
+def soft_f1(p, target):
+    return (2 * (p * target).sum(0) / (p + target).sum(0)).mean()
+
+
+@torch.enable_grad()
+def optimize(parameters, objective, lr, steps, decay=0.0, clip=None):
+    params = list(parameters)
+    if decay:
+        optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=decay)
+    else:
+        optimizer = torch.optim.Adam(params, lr=lr)
+
+    for _ in range(steps):
+        loss = objective()
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        if clip is not None:
+            nn.utils.clip_grad_norm_(params, clip, error_if_nonfinite=True)
+        optimizer.step()
+    for p in params:
+        p.requires_grad_(False)
+
+
+class RankCalibration:
+    def __init__(self, y, classes):
+        self.y = y
+        pairs, weights = [], []
+        for i in range(classes):
+            pos = torch.where(y == i)[0] * classes + i
+            neg = torch.where(y != i)[0] * classes + i
+            pair = torch.cartesian_prod(pos, neg)
+            pairs.append(pair)
+            weight = 1 / (classes * len(pair))
+            weights.append(torch.full((len(pair),), weight, dtype=torch.float64))
+        self.pos, self.neg = torch.cat(pairs).T.contiguous()
+        self.weights = torch.cat(weights)
+
+    def loss(self, logits, weight):
+        prob = logits.softmax(-1).flatten()
+        diff = prob.index_select(0, self.neg) - prob.index_select(0, self.pos)
+        rank = 0.5 * ((diff / 0.035).sigmoid() + (diff / 0.10).sigmoid())
+        return torch.dot(rank, self.weights) + weight * F.cross_entropy(logits, self.y)
+
+    def fit(self, x, base, inner):
+        classes = base.size(1)
+        anchor = torch.empty_like(base)
+        raw = torch.empty_like(base)
+        for k in inner.unique():
+            test = inner == k
+            model = train_prototypes(x[~test], self.y[~test], classes)
+            logits = model(x[test])
+            raw[test] = logits.double()
+            anchor[test] = preserve_status(base[test], logits.softmax(1))
+
+        self.model = train_prototypes(x, self.y, classes)
+        self.scale = nn.Parameter(anchor.new_zeros(2))
+        self.mix = nn.Parameter(anchor.new_full((2,), -1.0))
+        ref, current, candidate = self.axes(anchor, base, raw)
+        self.ratio = current.std(0).clamp_min(0.05) / candidate.std(0).clamp_min(0.05)
+        self.bias = current.mean(0) - candidate.mean(0) * self.ratio
+
+        def boundary_loss():
+            logits = self.calibrate(anchor, ref, current, candidate)
+            penalty = 0.002 * self.scale.square().sum() + 0.00035 * (self.mix + 1).square().sum()
+            return self.loss(logits, 0.025) + penalty
+
+        optimize([self.scale, self.mix], boundary_loss, lr=0.065, steps=48)
+        return anchor
+
+    def predict(self, signal, base):
+        logits = self.model(signal.float())
+        prob = preserve_status(base, logits.softmax(1))
+        ref, current, candidate = self.axes(prob, base, logits.double())
+        return self.calibrate(prob, ref, current, candidate).softmax(1)
+
+    @staticmethod
+    def axes(prob, base, raw):
+        ref = prob[:, [0, 1, -1]].clamp_min(1e-30).log()
+        initial = base[:, [0, 1, -1]].clamp_min(1e-30).log()
+        scores = raw[:, [0, 1, -1]]
+        status = ref[:, 0] - ref[:, 1:].amax(1)
+        direction = (ref[:, 2] - ref[:, 1]) / 2
+        current = torch.stack([status, direction], dim=1)
+
+        status = scores[:, 0] - scores[:, 1:].amax(1)
+        direction = (initial[:, 2] - initial[:, 1]) / 2
+        candidate = torch.stack([status, direction], dim=1)
+        return ref, current, candidate
+
+    def calibrate(self, prob, ref, current, candidate):
+        candidate = candidate * self.ratio + self.bias
+        scores = torch.lerp(current, candidate, self.mix.sigmoid())
+        factor = (2.4 * (self.scale / 2.4).tanh()).exp()
+        status, diff = (scores * factor).unbind(1)
+        risk = torch.stack([-diff, diff], dim=1)
+        logits = torch.cat([status[:, None], risk - risk.amax(1, keepdim=True)], dim=1)
+        return self.allocate(project(logits, ref), prob)
+
+    @staticmethod
+    def allocate(logits, anchor):
+        if anchor.size(1) == 3:
+            return logits
+        middle = anchor[:, 2:-1]
+        other = logits.softmax(1) * (1 - middle.sum(1, keepdim=True))
+        candidate = torch.cat([other[:, :2], middle, other[:, 2:]], dim=1)
+
+        top = anchor.argmax(1, keepdim=True)
+        initial = anchor.gather(1, top) - anchor
+        margin = candidate.gather(1, top) - candidate
+        ratio = 0.95 * initial / (initial - margin).clamp_min(1e-14)
+        safe = torch.where(margin < 0.05 * initial, ratio, 1.0)
+        weight = safe.amin(1, keepdim=True).clamp(0, 1)
+        return torch.lerp(anchor, candidate, weight).clamp_min(1e-30).log()
+
+    def levels(self, support, trials):
+        scale = nn.Parameter(torch.zeros(2, dtype=torch.float64))
+        reference = log_prob(support)
+
+        def transform(logits):
+            factor = (1.5 * (scale / 1.5).tanh()).exp()
+            z = logits - logits[:, 1:].amax(1, keepdim=True)
+            return torch.cat([factor[0] * z[:, :1], factor[1] * z[:, 1:]], dim=1)
+
+        def level_loss():
+            return self.loss(transform(reference), 0.035) + 0.004 * scale.square().sum()
+
+        optimize([scale], level_loss, lr=0.055, steps=24)
+        outer, inner = trials[0], trials[1:]
+        average = 0.5 * (outer + inner.mean(0))
+        agree = (inner.argmax(2) == average.argmax(1)).all(0)
+        adjusted = project(average.clamp_min(1e-30).log(), outer.clamp_min(1e-30).log())
+        prob = torch.where(agree[:, None], average, adjusted.softmax(1))
+        return transform(log_prob(prob)).softmax(1)
+
+
+def preserve_status(base, revised):
+    initial = log_prob(base.double())
+    risk = log_prob(revised[:, 1:].double())
+    margin = initial[:, 0] - initial[:, 1:].amax(1)
+    control = risk.amax(1) + margin
+    return torch.cat([control[:, None], risk], dim=1).softmax(1)
+
+
+def project(scores, anchor):
+    top = anchor.argmax(1, keepdim=True)
+    mask = torch.arange(scores.size(1), device=scores.device)[None] == top
+    gap = anchor.gather(1, top) - anchor
+    margin = (0.05 * gap).clamp_min(1e-6).masked_fill(mask, 0)
+
+    best = scores.gather(1, top)
+    other = (scores + margin).masked_fill(mask, -torch.inf)
+    other = other.sort(1, descending=True).values[:, :-1]
+    ranks = torch.arange(2, scores.size(1) + 1, dtype=scores.dtype, device=scores.device)
+    average = (other.cumsum(1) + best) / ranks
+    threshold = torch.maximum(best, average.amax(1, keepdim=True))
+    return torch.where(mask, threshold, torch.minimum(scores, threshold - margin))
+
+
+Quality = namedtuple('Quality', ['weak', 'auc_gap', 'expression_auc', 'std_error'])
+
+
+class ResidualDecoder:
+    def __init__(self, views, base, y, anchor, affinity):
+        self.views = views
+        self.base = base
+        self.y = y
+        self.anchor = anchor
+        self.affinity = affinity
+        self.counts = y.bincount(minlength=base.size(1))
 
     @torch.no_grad()
-    def refine(self, decoder: Callable[[Tensor, Tensor], Tensor]) -> Tensor:
-        views, base, y, anchor, _ = self
-        axes = base.size(1) - 1
-        counts = y.bincount(minlength=axes + 1)
-        fused = fuse(views.expression, views.network, counts)
+    def refine(self, calibration):
+        self.calibration = calibration
+        self.fused = fuse(self.views.expression, self.views.network, self.counts)
+        change, conservative, quality = self.adjustments()
+        initial = self.predict(change)
 
-        def infer(delta: Tensor) -> Tensor:
-            active = delta.abs().sum(1, keepdim=True) > 1e-14
-            p = adjust(views, fused, counts, delta)
-            features = torch.where(active, contrasts(p), views.signal[:, :axes])
-            signal = torch.cat([features, views.signal[:, axes:]], 1)
-            return decoder(signal, torch.where(active, p, base))
+        before = class_shift(self.anchor, self.y)
+        after = class_shift(initial[:len(self.y)], self.y)
+        shift = common_shift(before, after)
+        gate = quality.weak * (1 + quality.auc_gap).clamp(0, 1)
 
-        nominal, robust, q = self.adjustments()
-        initial = infer(nominal)
-        shift = _agreement(_alignment(anchor, y), _alignment(initial[: len(y)], y))
-        gate = q.weak * (1 + q.gap).clamp(0, 1)
+        primary = self.blend(change, conservative, gate, initial) + shift
+        alternate = primary
+        if not torch.equal(gate, quality.weak):
+            alternate = self.blend(change, conservative, quality.weak, initial) + shift
 
-        def blend(trust: Tensor) -> Tensor:
-            if not trust.any():
-                return log_prob(initial) + shift
-            risk = torch.lerp(nominal[:, 1:], robust, trust)
-            return log_prob(infer(torch.cat([nominal[:, :1], risk], 1))) + shift
+        prob = self.calibrate(primary, alternate, quality, gate)
+        prob = self.adjust_status(prob, shift)
+        return self.feedback(prob)
 
-        primary = blend(gate)
-        alternate = primary if torch.equal(gate, q.weak) else blend(q.weak)
-        score = self.calibrate(primary, alternate, q, gate)
-        return self.feedback(self.adjust_status(score, shift))
+    def predict(self, change):
+        n = self.base.size(1) - 1
+        active = change.abs().sum(1, keepdim=True) > 1e-14
+        prob = adjust(self.views, self.fused, self.counts, change)
+        scores = torch.where(active, contrasts(prob), self.views.signal[:, :n])
+        signal = torch.cat([scores, self.views.signal[:, n:]], dim=1)
+        base = torch.where(active, prob, self.base)
+        return self.calibration.predict(signal, base)
 
-    def adjustments(self) -> tuple[Tensor, Tensor, Quality]:
-        views, base, y, anchor, _ = self
-        logits, prior, network = map(log_prob, (base, anchor, views.network))
-        nominal, robust, quality = [], [], []
-        for i, (a, b) in enumerate(comparisons(y, base.size(1))):
-            feature = views.channels[i]
-            mean, width = _location(feature, a, b)
-            z = ((feature - mean) / width).clamp(-4, 4)
-            auc = concordance(feature, a, b)
-            margin = logits[:, 1:].amax(1) - logits[:, 0] if i == 0 else logits[:, i + 1] - logits[:, i]
-            mu, sd = _location(margin, a, b)
+    def blend(self, change, conservative, gate, initial):
+        if not gate.any():
+            return log_prob(initial)
+        risk = torch.lerp(change[:, 1:], conservative, gate)
+        scores = torch.cat([change[:, :1], risk], dim=1)
+        return log_prob(self.predict(scores))
+
+    def adjustments(self):
+        y = self.y
+        logits = log_prob(self.base)
+        anchor = log_prob(self.anchor)
+        network = log_prob(self.views.network)
+        changes, conservative, quality = [], [], []
+
+        for i, (left, right) in enumerate(comparisons(y, self.base.size(1))):
+            x = self.views.channels[i]
+            mean, std = group_stats(x, left, right)
+            z = ((x - mean) / std).clamp(-4, 4)
+            auc = concordance(x, left, right)
+
             if i == 0:
+                margin = logits[:, 1:].amax(1) - logits[:, 0]
                 pooled = z @ (auc * 40).softmax(0)
-                center, scale = _location(pooled, a, b)
-                error = (anchor.argmax(1) == 0).double() - a.double()
-                trust = (-error.sum() / error.square().sum().clamp_min(1).sqrt() - 1.65).clamp(0, 1)
-                balance = (0.5 + 0.2 * (mu / sd).abs()).clamp(0.5, 0.8)
-                offset = center / scale + mu * (balance - 0.6) / (sd * 0.6 + 1e-12)
-                nominal.append(trust * sd * 0.6 * (pooled * (1 / scale) - offset) - trust * 0.6 * margin)
+                changes.append(self.status_change(margin, pooled, left, right))
                 continue
 
-            previous = concordance(prior[:, i + 1] - prior[:, i], a, b)
-            graph = concordance(network[:, i + 1] - network[:, i], a, b)
-            se = ((a.sum() + b.sum() + 1) / (12 * a.sum() * b.sum())).sqrt()
+            margin = logits[:, i + 1] - logits[:, i]
+            previous = concordance(anchor[:, i + 1] - anchor[:, i], left, right)
+            graph = concordance(network[:, i + 1] - network[:, i], left, right)
+            n1, n2 = left.sum(), right.sum()
+            se = ((n1 + n2 + 1) / (12 * n1 * n2)).sqrt()
             support = (torch.maximum(auc[2:].mean(), graph) - 0.5) / se
-            q = concordance(z, a, b)
-            quality.append(torch.stack([previous, q[2:].mean(), q[:2].mean(), se]))
-            for conservative in (False, True):
-                weights = (auc * (24 if conservative else 40)).softmax(0)
+            local_auc = concordance(z, left, right)
+            quality.append(torch.stack([previous, local_auc[2:].mean(), local_auc[:2].mean(), se]))
+
+            mean, std = group_stats(margin, left, right)
+            for cautious in (False, True):
+                scale = 24 if cautious else 40
+                weights = (auc * scale).softmax(0)
                 pooled = z @ weights
-                center, scale = _location(pooled, a, b)
-                if conservative:
-                    output, ratio = robust, 0.45
-                    trust = torch.maximum(((support - 1.65) * 2).clamp(0, 1), weights[2:].sum())
+                center, spread = group_stats(pooled, left, right)
+                if cautious:
+                    output = conservative
+                    gate = torch.maximum(((support - 1.65) * 2).clamp(0, 1), weights[2:].sum())
+                    alpha = 0.45 * weights[:2].sum()
                 else:
-                    output, ratio = nominal, 0.5
-                    gain = (concordance((pooled - center) / scale, a, b) - previous) / se
-                    trust = ((support - 1) * 2).clamp(0, 1) * ((gain + 0.4) * 2).clamp(0, 1)
-                alpha = ratio * weights[:2].sum()
-                offset = center / scale - alpha * mu / (sd + 1e-12)
-                output.append(trust * sd * (pooled * (1 / scale) - offset) - trust * alpha * margin)
+                    output = changes
+                    score = (pooled - center) / spread
+                    gain = (concordance(score, left, right) - previous) / se
+                    gate = ((support - 1) * 2).clamp(0, 1) * ((gain + 0.4) * 2).clamp(0, 1)
+                    alpha = 0.5 * weights[:2].sum()
+
+                offset = center / spread - alpha * mean / (std + 1e-12)
+                change = gate * std * (pooled * (1 / spread) - offset) - gate * alpha * margin
+                output.append(change)
 
         baseline, graph, expression, se = torch.stack(quality).unbind(1)
-        q = Quality((2.5 - (baseline - 0.5) / se).clamp(0, 1), (graph - expression) / se, expression, se)
-        return torch.stack(nominal, 1), torch.stack(robust, 1), q
+        weak = (2.5 - (baseline - 0.5) / se).clamp(0, 1)
+        gap = (graph - expression) / se
+        return torch.stack(changes, 1), torch.stack(conservative, 1), Quality(weak, gap, expression, se)
 
-    def calibrate(self, logits: Tensor, alternate: Tensor, q: Quality, gate: Tensor) -> Tensor:
-        base, y = self.base, self.y
-        confidence = (0.5 + 0.5 * q.gap).clamp(0, 1)
-        diff = torch.lerp(logits[:, 1:].diff(dim=1), alternate[:, 1:].diff(dim=1), confidence)
+    def status_change(self, margin, pooled, control, patient):
+        mean, std = group_stats(margin, control, patient)
+        center, spread = group_stats(pooled, control, patient)
+        error = (self.anchor.argmax(1) == 0).double() - control.double()
+        count = error.square().sum().clamp_min(1)
+        gate = (-error.sum() / count.sqrt() - 1.65).clamp(0, 1)
+        balance = (0.5 + 0.2 * (mean / std).abs()).clamp(0.5, 0.8)
+        offset = center / spread + mean * (balance - 0.6) / (std * 0.6 + 1e-12)
+        return gate * std * 0.6 * (pooled * (1 / spread) - offset) - gate * 0.6 * margin
+
+    def calibrate(self, logits, alternate, quality, gate):
+        confidence = (0.5 + 0.5 * quality.auc_gap).clamp(0, 1)
+        primary_diff = logits[:, 1:].diff(dim=1)
+        alternate_diff = alternate[:, 1:].diff(dim=1)
+        diff = torch.lerp(primary_diff, alternate_diff, confidence)
         decision = self.boundary(with_risk_margins(logits, diff))
-        ranking = self.boundary(self.local_contrasts(logits, q))
-        error = (y > 0).double() - (decision[: len(y)].argmax(1) > 0).double()
+        ranking = self.boundary(self.local_contrasts(logits, quality))
+
+        y = self.y
+        error = (y > 0).double() - (decision[:len(y)].argmax(1) > 0).double()
         strength = ((error.sum() + 0.5) / (error.abs().sum() + 1)).clamp(0, 1)
-        risk = base[:, 1:].clamp_min(1e-16)
+        risk = self.base[:, 1:].clamp_min(1e-16)
         shift = strength * (gate.mean() * (risk.sum(1).log() - risk.amax(1).log()))
+        ranking = shift_control(ranking, shift)
+        decision = shift_control(decision, shift)
+        return project(ranking, decision).softmax(1)
 
-        def shifted(probs: Tensor) -> Tensor:
-            score = log_prob(probs)
-            score[:, 0] -= shift
-            return score.softmax(1).clamp_min(1e-30).log()
-
-        return project(shifted(ranking), shifted(decision)).softmax(1)
-
-    def local_contrasts(self, logits: Tensor, q: Quality) -> Tensor:
+    def local_contrasts(self, logits, quality):
         local, y = self.views.local, self.y
         margins = []
-        for j, delta in enumerate(logits[:, 1:].diff(dim=1).T):
-            a, b = y == j + 1, y == j + 2
-            z, scale = _normalize(delta, a, b)
-            unit, _ = _normalize(local[:, j + 1], a, b)
-            memory, _ = _normalize(unit.mean(1), a, b)
-            advantage = (concordance(memory, a, b) - q.expression[j]) / q.error[j]
-            gate = q.weak[j] * (0.5 + advantage).clamp(0, 1)
-            overlap = F.cosine_similarity(z[: len(y)][a | b], memory[: len(y)][a | b], dim=0).clamp(0, 1)
-            margins.append(delta + 0.5 * gate * scale * (memory - overlap * z))
-        return with_risk_margins(logits, torch.stack(margins, 1))
+        for i, diff in enumerate(logits[:, 1:].diff(dim=1).T):
+            left, right = y == i + 1, y == i + 2
+            z, scale = standardize(diff, left, right)
+            features, _ = standardize(local[:, i + 1], left, right)
+            score, _ = standardize(features.mean(1), left, right)
 
-    def boundary(self, p: Tensor) -> Tensor:
-        local, y = self.views.local, self.y
-        a, b = y == 0, y == 1
+            auc = concordance(score, left, right)
+            gain = (auc - quality.expression_auc[i]) / quality.std_error[i]
+            gate = quality.weak[i] * (0.5 + gain).clamp(0, 1)
+            rows = left | right
+            overlap = F.cosine_similarity(z[:len(y)][rows], score[:len(y)][rows], dim=0)
+            residual = score - overlap.clamp(0, 1) * z
+            margins.append(diff + 0.5 * gate * scale * residual)
+        return with_risk_margins(logits, torch.stack(margins, dim=1))
+
+    def boundary(self, p):
+        control, first = self.y == 0, self.y == 1
         logits = log_prob(p)
-        previous = logits[:, 1] - logits[:, 0]
-        features = _normalize(local[:, 0], a, b)[0].clamp(-4, 4)
-        weights = (40 * concordance(features, a, b)).softmax(0)
-        score, _ = _normalize(features @ weights, a, b)
-        z, sd = _normalize(previous, a, b)
-        auc = concordance(previous, a, b)
-        gate = ((concordance(score, a, b) - auc) / (1 - auc).clamp_min(0.02) * 4).clamp(0, 1)
-        logits[:, 0] -= gate * sd * (score - z) * logits[:, 1:].softmax(1)[:, 0]
+        margin = logits[:, 1] - logits[:, 0]
+        features, _ = standardize(self.views.local[:, 0], control, first)
+        features = features.clamp(-4, 4)
+        weights = (40 * concordance(features, control, first)).softmax(0)
+        score, _ = standardize(features @ weights, control, first)
+        z, std = standardize(margin, control, first)
+        auc = concordance(margin, control, first)
+        gain = concordance(score, control, first) - auc
+        gate = (gain / (1 - auc).clamp_min(0.02) * 4).clamp(0, 1)
+        logits[:, 0] -= gate * std * (score - z) * logits[:, 1:].softmax(1)[:, 0]
         return logits.softmax(1)
 
-    def adjust_status(self, p: Tensor, shift: Tensor) -> Tensor:
+    def adjust_status(self, p, shift):
         y = self.y
-        target = y.bincount(minlength=p.size(1)).double()
-        hard = p[: len(y)].argmax(1).bincount(minlength=p.size(1)).double()
-        soft = p[: len(y)].sum(0)
-        alignment = _agreement(((target + 1) / (hard + 1)).log(), ((target + 1) / (soft + 1)).log())
-        logits = p.clamp_min(1e-20).log() + 0.5 * (shift.abs().sum() > 1e-8).double() * alignment
+        target = self.counts.double()
+        hard = p[:len(y)].argmax(1).bincount(minlength=p.size(1)).double()
+        soft = p[:len(y)].sum(0)
+        hard_shift = ((target + 1) / (hard + 1)).log()
+        soft_shift = ((target + 1) / (soft + 1)).log()
+        alignment = common_shift(hard_shift, soft_shift)
+
+        logits = p.clamp_min(1e-20).log()
+        if shift.abs().sum() > 1e-8:
+            logits = logits + 0.5 * alignment
         gap = logits[:, 1:].amax(1) - logits[:, 0]
-        train_gap = gap[: len(y)]
+        train_gap = gap[:len(y)]
         patients = (y > 0).double()
         scale = gap.new_ones(())
         for _ in range(8):
@@ -490,274 +811,113 @@ class ResidualDecoder(NamedTuple):
         logits[:, 0] -= (scale - 1) * gap
         return logits.softmax(1)
 
-    def feedback(self, p: Tensor) -> Tensor:
+    def feedback(self, p):
         y = self.y
         gate, weights = self.attention(p.size(1))
-        raw = p.clamp_min(1e-20).log()
+        logits = p.clamp_min(1e-20).log()
+        status = logits[:, 1:].amax(1) - logits[:, 0]
+        logits[:, 0] -= gate * neighbour_error(weights, y >= 0, y > 0, status)
 
-        def error(mask: Tensor, positive: Tensor, margin: Tensor) -> Tensor:
-            local = weights[:, mask]
-            local = local - local.mean(1, keepdim=True)
-            local = local / local.norm(dim=1, keepdim=True).clamp_min(0.05)
-            label = positive[mask].double()
-            residual = label - margin[: len(y)][mask].sigmoid()
-            sd = (label.mean() * (1 - label.mean())).sqrt().clamp_min(0.2)
-            return local @ residual / sd
+        margins = logits[:, 1:].diff(dim=1)
+        for i, diff in enumerate(margins.T, 1):
+            use = (y == i) | (y == i + 1)
+            diff.add_(gate * neighbour_error(weights, use, y == i + 1, diff))
+        return with_risk_margins(logits, margins)
 
-        margins = raw[:, 1:].diff(dim=1)
-        raw[:, 0] -= gate * error(y >= 0, y > 0, raw[:, 1:].amax(1) - raw[:, 0])
-        for j, delta in enumerate(margins.T, 1):
-            delta.add_(gate * error((y == j) | (y == j + 1), y == j + 1, delta))
-        return with_risk_margins(raw, margins)
-
-    def attention(self, classes: int) -> tuple[Tensor, Tensor]:
-        similarity, y = self.affinity, self.y
+    def attention(self, classes):
+        y = self.y
         n = len(y)
         labels = F.one_hot(y, classes).double()
-        sim = similarity.double()
-        mask = torch.eye(sim.size(1), n, dtype=torch.bool)
-        neighbors = sim[:, :n].mean(0).masked_fill(mask[:n], -torch.inf).topk(max(3, int(n**0.5))).indices
-        guess = (labels[neighbors].mean(1) / labels.mean(0)).argmax(1)
+        similarity = self.affinity.double()
+        mask = torch.eye(similarity.size(1), n, dtype=torch.bool)
+
+        k = max(3, int(n ** 0.5))
+        train_sim = similarity[:, :n].mean(0).masked_fill(mask[:n], -torch.inf)
+        neighbours = train_sim.topk(k).indices
+        prediction = (labels[neighbours].mean(1) / labels.mean(0)).argmax(1)
         counts = labels.sum(0)
-        hits = labels.T @ (guess == y).double()
+        hits = labels.T @ (prediction == y).double()
         quality = ((2 * hits - counts) / counts.sqrt()).min()
         gate = (quality - 1).clamp(0, 1)
+
         uniform = (~mask).double() / (~mask).sum(1, keepdim=True)
-        z = (sim - (sim * uniform).sum(2, keepdim=True)).masked_fill(mask, 0.0)
+        mean = (similarity * uniform).sum(2, keepdim=True)
+        z = (similarity - mean).masked_fill(mask, 0.0)
         z = z / z.square().mean(2, keepdim=True).sqrt().clamp_min(0.01)
-        hub = z[:, :n].sum(1, keepdim=True) / (n - 1)
-        weights = (z - hub).masked_fill(mask, -torch.inf).softmax(2) - uniform
-        return gate, (weights / weights.norm(dim=2, keepdim=True).clamp_min(0.01)).mean(0)
+        center = z[:, :n].sum(1, keepdim=True) / (n - 1)
+        weights = (z - center).masked_fill(mask, -torch.inf).softmax(2) - uniform
+        weights = weights / weights.norm(dim=2, keepdim=True).clamp_min(0.01)
+        return gate, weights.mean(0)
 
 
-def concordance(x: Tensor, a: Tensor, b: Tensor) -> Tensor:
-    observed = x[: len(a)]
-    difference = observed[b][:, None] - observed[a][None]
-    return ((difference > 0).double() + 0.5 * (difference == 0).double()).mean((0, 1))
+def neighbour_error(weights, mask, positive, margin):
+    local = weights[:, mask]
+    local = local - local.mean(1, keepdim=True)
+    local = local / local.norm(dim=1, keepdim=True).clamp_min(0.05)
+    label = positive[mask].double()
+    residual = label - margin[:len(mask)][mask].sigmoid()
+    std = (label.mean() * (1 - label.mean())).sqrt().clamp_min(0.2)
+    return local @ residual / std
 
 
-def _location(x: Tensor, a: Tensor, b: Tensor, floor: float = 1e-7) -> tuple[Tensor, Tensor]:
-    v = x[: len(a)]
-    return 0.5 * (v[a].mean(0) + v[b].mean(0)), v[a | b].std(0, unbiased=False).clamp_min(floor)
+def adjust(views, current, counts, delta):
+    diff = F.pad(delta[:, 1:].cumsum(1), (1, 0))
+    risk = log_prob(current[:, 1:])
+    reference = risk - 0.5 * counts[1:].double().log()
+    margin = delta[:, 0] + risk.amax(1) - (risk + diff).amax(1)
+    change = margin + (reference + diff).logsumexp(1) - reference.logsumexp(1)
+    expression = shift_branch(views.expression, diff / 3, change)
+    network = shift_branch(views.network, diff * (5 / 6), change)
+    return fuse(expression, network, counts)
 
 
-def _normalize(x: Tensor, a: Tensor, b: Tensor) -> tuple[Tensor, Tensor]:
-    center, scale = _location(x, a, b, 0.001)
-    return (x - center) / scale, scale
+def shift_branch(prob, offset, change):
+    logits = log_prob(prob.double())
+    score = logits[:, 1:].logsumexp(1, keepdim=True) - logits[:, :1] + change[:, None] / 2.4
+    risk = (logits[:, 1:] + offset).log_softmax(1)
+    return torch.cat([torch.zeros_like(score), score + risk], dim=1).softmax(1)
 
 
-def _alignment(p: Tensor, y: Tensor) -> Tensor:
-    true = F.one_hot(y, p.size(1)).double()
-    called = F.one_hot(p.argmax(1), p.size(1)).double()
-    error = true - called
+def shift_control(prob, shift):
+    logits = log_prob(prob)
+    logits[:, 0] -= shift
+    return logits.softmax(1).clamp_min(1e-30).log()
+
+
+def with_risk_margins(reference, differences):
+    risk = F.pad(differences.cumsum(1), (1, 0))
+    gap = reference[:, :1] - reference[:, 1:].amax(1, keepdim=True)
+    return torch.cat([gap, risk - risk.amax(1, keepdim=True)], dim=1).softmax(1)
+
+
+def concordance(x, left, right):
+    train = x[:len(left)]
+    diff = train[right][:, None] - train[left][None]
+    wins = (diff > 0).double() + 0.5 * (diff == 0).double()
+    return wins.mean((0, 1))
+
+
+def group_stats(x, left, right, floor=1e-7):
+    train = x[:len(left)]
+    mean = 0.5 * (train[left].mean(0) + train[right].mean(0))
+    std = train[left | right].std(0, unbiased=False).clamp_min(floor)
+    return mean, std
+
+
+def standardize(x, left, right):
+    mean, std = group_stats(x, left, right, 0.001)
+    return (x - mean) / std, std
+
+
+def class_shift(p, y):
+    target = F.one_hot(y, p.size(1)).double()
+    predicted = F.one_hot(p.argmax(1), p.size(1)).double()
+    error = target - predicted
     variance = error.var(0, unbiased=False) * len(y)
-    trust = (1 - 2 * variance.clamp_min(1).sqrt() / error.sum(0).abs().clamp_min(1)).clamp_min(0)
-    return trust * ((true.sum(0) + 1) / (called.sum(0) + 1)).log()
+    noise = 2 * variance.clamp_min(1).sqrt()
+    weight = (1 - noise / error.sum(0).abs().clamp_min(1)).clamp_min(0)
+    return weight * ((target.sum(0) + 1) / (predicted.sum(0) + 1)).log()
 
 
-def _agreement(a: Tensor, b: Tensor) -> Tensor:
+def common_shift(a, b):
     return b.sign() * torch.minimum(b.abs(), a.abs()) * (b.sign() == a.sign())
-
-
-class RankCalibration:
-    def __init__(self, y: Tensor, classes: int) -> None:
-        self.y = y
-        pairs, weights = [], []
-        for i in range(classes):
-            positive = torch.where(y == i)[0] * classes + i
-            negative = torch.where(y != i)[0] * classes + i
-            pairs.append(torch.cartesian_prod(positive, negative))
-            count = len(pairs[-1])
-            weights.append(torch.full((count,), 1 / (classes * count), dtype=torch.float64))
-        self.pos, self.neg = torch.cat(pairs).T.contiguous()
-        self.weights = torch.cat(weights)
-
-    def loss(self, logits: Tensor, weight: float) -> Tensor:
-        p = logits.softmax(-1).flatten()
-        delta = p.index_select(0, self.neg) - p.index_select(0, self.pos)
-        ranking = torch.dot(0.5 * ((delta / 0.035).sigmoid() + (delta / 0.10).sigmoid()), self.weights)
-        return ranking + weight * F.cross_entropy(logits, self.y)
-
-    def fit(self, x: Tensor, base: Tensor, inner: Tensor) -> tuple[Callable[[Tensor, Tensor], Tensor], Tensor]:
-        y = self.y
-        classes = base.size(1)
-        anchor, raw = torch.empty_like(base), torch.empty_like(base)
-        for fold in inner.unique():
-            held = inner == fold
-            model = train_prototypes(x[~held], y[~held], classes)
-            logits = model(x[held])
-            raw[held] = logits.double()
-            anchor[held] = preserve_status(base[held], logits.softmax(1))
-
-        model = train_prototypes(x, y, classes)
-        calibration = self.boundary(anchor, base, raw)
-
-        def decode(signal: Tensor, p: Tensor) -> Tensor:
-            logits = model(signal.float())
-            revised = preserve_status(p, logits.softmax(1))
-            return calibration(revised, p, logits.double()).softmax(1)
-
-        return decode, anchor
-
-    def boundary(self, anchor: Tensor, base: Tensor, raw: Tensor) -> Callable[[Tensor, Tensor, Tensor], Tensor]:
-        scale = nn.Parameter(anchor.new_zeros(2))
-        mix = nn.Parameter(anchor.new_full((2,), -1.0))
-
-        def axes(p: Tensor, base: Tensor, raw: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-            ref = p[:, [0, 1, -1]].clamp_min(1e-30).log()
-            prior = base[:, [0, 1, -1]].clamp_min(1e-30).log()
-            scores = raw[:, [0, 1, -1]]
-            a = torch.stack([ref[:, 0] - ref[:, 1:].amax(1), (ref[:, 2] - ref[:, 1]) / 2], 1)
-            b = torch.stack([scores[:, 0] - scores[:, 1:].amax(1), (prior[:, 2] - prior[:, 1]) / 2], 1)
-            return ref, a, b
-
-        ref, a, b = axes(anchor, base, raw)
-        ratio = a.std(0).clamp_min(0.05) / b.std(0).clamp_min(0.05)
-        bias = a.mean(0) - b.mean(0) * ratio
-
-        def calibrate(p: Tensor, ref: Tensor, a: Tensor, b: Tensor) -> Tensor:
-            values = torch.lerp(a, b * ratio + bias, mix.sigmoid())
-            h, d = (values * (2.4 * (scale / 2.4).tanh()).exp()).unbind(1)
-            risk = torch.stack([-d, d], 1)
-            logits = torch.cat([h[:, None], risk - risk.amax(1, keepdim=True)], 1)
-            return self.allocate(project(logits, ref), p)
-
-        def objective() -> Tensor:
-            logits = calibrate(anchor, ref, a, b)
-            penalty = 0.002 * scale.square().sum() + 0.00035 * (mix + 1).square().sum()
-            return self.loss(logits, 0.025) + penalty
-
-        optimize([scale, mix], objective, lr=0.065, steps=48)
-        return lambda p, base, raw: calibrate(p, *axes(p, base, raw))
-
-    @staticmethod
-    def allocate(logits: Tensor, anchor: Tensor) -> Tensor:
-        if anchor.size(1) == 3:
-            return logits
-        middle = anchor[:, 2:-1]
-        adjusted = logits.softmax(1) * (1 - middle.sum(1, keepdim=True))
-        candidate = torch.cat((adjusted[:, :2], middle, adjusted[:, 2:]), 1)
-        top = anchor.argmax(1, keepdim=True)
-        initial = anchor.gather(1, top) - anchor
-        margin = candidate.gather(1, top) - candidate
-        safe = torch.where(margin < 0.05 * initial, 0.95 * initial / (initial - margin).clamp_min(1e-14), 1.0)
-        alpha = safe.amin(1, keepdim=True).clamp(0, 1)
-        return torch.lerp(anchor, candidate, alpha).clamp_min(1e-30).log()
-
-    def levels(self, support: Tensor, trials: Tensor) -> Tensor:
-        scale = nn.Parameter(torch.zeros(2, dtype=torch.float64))
-
-        def transform(p: Tensor) -> Tensor:
-            factors = (1.5 * (scale / 1.5).tanh()).exp()
-            z = p - p[:, 1:].amax(1, keepdim=True)
-            return torch.cat([factors[0] * z[:, :1], factors[1] * z[:, 1:]], 1)
-
-        reference = log_prob(support)
-
-        def objective() -> Tensor:
-            logits = transform(reference)
-            return self.loss(logits, 0.035) + 0.004 * scale.square().sum()
-
-        optimize([scale], objective, lr=0.055, steps=24)
-        current, inner = trials[0], trials[1:]
-        pooled = 0.5 * (current + inner.mean(0))
-        unanimous = (inner.argmax(2) == pooled.argmax(1)).all(0)
-        guarded = project(pooled.clamp_min(1e-30).log(), current.clamp_min(1e-30).log()).softmax(1)
-        return transform(log_prob(torch.where(unanimous[:, None], pooled, guarded))).softmax(1)
-
-
-def train_prototypes(x: Tensor, y: Tensor, classes: int) -> Callable[[Tensor], Tensor]:
-    groups = (3, 2) if classes == 3 else (3, 2, 5)
-    axes = len(groups)
-    initial = (
-        [[-1.0, -0.2], [0.0, -1.0], [0.0, 1.0]]
-        if classes == 3
-        else [[-1.0, -0.2, 0.0], [0.0, -1.0, -0.5], [0.5, 0.0, 1.0], [0.0, 1.0, -0.5]]
-    )
-    origin = torch.tensor(initial)
-    offset = nn.Parameter(torch.zeros(axes))
-    prototypes = nn.Parameter(torch.zeros_like(origin))
-    temperature = nn.Parameter(torch.zeros(1))
-    mean, std = x.mean(0), x.std(0).clamp_min(1e-6)
-    target = F.one_hot(y, classes).float()
-    counts = target.sum(0).log()
-    prior = counts - counts.mean()
-    weights = (-0.5 * prior).exp()
-
-    def components(features: Tensor) -> tuple[Tensor, Tensor]:
-        z = (features - mean) / std
-        memory = torch.stack([v.mean(1) for v in z[:, axes:].split(groups, 1)], 1)
-        return z[:, :axes], memory
-
-    fused, memory = components(x)
-    overlap = (fused * memory).mean(0) / memory.square().mean(0).clamp_min(0.01)
-
-    def residual(fused: Tensor, memory: Tensor) -> Tensor:
-        gain = (0.8 + 0.15 * offset.tanh()) * overlap
-        return fused - gain * memory
-
-    def project(z: Tensor, center: Tensor, scale: Tensor) -> Tensor:
-        profiles = origin + 0.15 * prototypes.tanh()
-        return ((z - center) / scale @ profiles.T + 0.5 * prior) * temperature.exp()
-
-    def objective() -> Tensor:
-        z = residual(fused, memory)
-        logits = project(z, z.mean(0), z.std(0).clamp_min(0.08))
-        penalty = 0.04 * offset.square().sum() + 0.05 * prototypes.square().sum()
-        return (
-            F.cross_entropy(logits, y, weight=weights) - 0.5 * soft_f1((2 * logits).softmax(1), target) + penalty
-        )
-
-    optimize([offset, prototypes, temperature], objective, lr=0.025, steps=24, decay=0.1, clip=1.0)
-    z = residual(fused, memory)
-    center, scale = z.mean(0), z.std(0).clamp_min(0.08)
-
-    def predict(features: Tensor) -> Tensor:
-        return project(residual(*components(features)), center, scale)
-
-    return predict
-
-
-def preserve_status(base: Tensor, revised: Tensor) -> Tensor:
-    logits = log_prob(base.double())
-    risk = log_prob(revised[:, 1:].double())
-    margin = logits[:, 0] - logits[:, 1:].amax(1)
-    control = risk.amax(1) + margin
-    return torch.cat([control[:, None], risk], dim=1).softmax(1)
-
-
-def project(scores: Tensor, anchor: Tensor) -> Tensor:
-    top = anchor.argmax(1, keepdim=True)
-    own = scores.gather(1, top)
-    mask = torch.arange(scores.size(1), device=scores.device)[None] == top
-    margin = (0.05 * (anchor.gather(1, top) - anchor)).clamp_min(1e-6).masked_fill(mask, 0)
-    alternatives = (scores + margin).masked_fill(mask, -torch.inf).sort(1, descending=True).values[:, :-1]
-    ranks = torch.arange(2, scores.size(1) + 1, dtype=scores.dtype, device=scores.device)
-    threshold = torch.maximum(own, ((alternatives.cumsum(1) + own) / ranks).amax(1, keepdim=True))
-    return torch.where(mask, threshold, torch.minimum(scores, threshold - margin))
-
-
-def soft_f1(p: Tensor, target: Tensor) -> Tensor:
-    return (2 * (p * target).sum(0) / (p + target).sum(0)).mean()
-
-
-@torch.enable_grad()
-def optimize(
-    parameters: list[Tensor],
-    objective: Callable[[], Tensor],
-    *,
-    lr: float,
-    steps: int,
-    decay: float = 0.0,
-    clip: float | None = None,
-) -> None:
-    algorithm = torch.optim.AdamW if decay else torch.optim.Adam
-    optimizer = algorithm(parameters, lr=lr, weight_decay=decay)
-    for _ in range(steps):
-        optimizer.zero_grad(set_to_none=True)
-        objective().backward()
-        if clip is not None:
-            nn.utils.clip_grad_norm_(parameters, clip, error_if_nonfinite=True)
-        optimizer.step()
-    for p in parameters:
-        p.requires_grad_(False)
